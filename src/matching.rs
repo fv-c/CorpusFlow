@@ -168,33 +168,40 @@ fn select_best_candidate(
         let next = corpus_index.grains.get(index + 1)?;
         (next.source_index == corpus_index.grains[index].source_index).then_some(index + 1)
     });
-    let score = |candidate_index: usize| {
-        let mut cost = model.score_candidate(
+    let repetition_cost = |candidate_index: usize| match history {
+        Some(history) if continuation_index != Some(candidate_index) => {
+            history.cost(candidate_index, step)
+        }
+        _ => 0.0,
+    };
+
+    let mut best_grain_index = 0;
+    let mut best_cost = model.score_candidate(
+        target_descriptor,
+        corpus_index.normalized_descriptors[0],
+        previous,
+        &corpus_index.grains[0],
+    );
+    best_cost.repetition_cost = repetition_cost(0);
+    best_cost.total_cost += best_cost.repetition_cost;
+
+    for candidate_index in 1..corpus_index.normalized_descriptors.len() {
+        let mut candidate_cost = model.score_candidate(
             target_descriptor,
             corpus_index.normalized_descriptors[candidate_index],
             previous,
             &corpus_index.grains[candidate_index],
         );
 
-        if let Some(history) = history {
-            if continuation_index != Some(candidate_index) {
-                cost.repetition_cost = history.cost(candidate_index, step);
-                cost.total_cost += cost.repetition_cost;
-            }
-        }
-
-        cost
-    };
-
-    let mut best_grain_index = 0;
-    let mut best_cost = score(0);
-
-    for candidate_index in 1..corpus_index.normalized_descriptors.len() {
-        let candidate_cost = score(candidate_index);
-
+        // Repetition can only add cost, so it is looked up for winners only.
         if candidate_cost.total_cost < best_cost.total_cost {
-            best_grain_index = candidate_index;
-            best_cost = candidate_cost;
+            candidate_cost.repetition_cost = repetition_cost(candidate_index);
+            candidate_cost.total_cost += candidate_cost.repetition_cost;
+
+            if candidate_cost.total_cost < best_cost.total_cost {
+                best_grain_index = candidate_index;
+                best_cost = candidate_cost;
+            }
         }
     }
 
