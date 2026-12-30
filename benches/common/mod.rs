@@ -2,7 +2,10 @@
 
 use corpusflow::{
     audio::MonoBuffer,
-    config::{OverlapScheduleMode, RenderMode, StereoRouting, WindowKind},
+    config::{
+        AmbisonicsChannelOrdering, AmbisonicsNormalization, OverlapScheduleMode, RenderMode,
+        StereoRouting, WindowKind,
+    },
     corpus::CorpusSourceFile,
     descriptor::{DescriptorNormalization, DescriptorVector},
     index::{CorpusGrainEntry, CorpusIndex, CorpusSourceInfo},
@@ -145,7 +148,11 @@ pub fn build_render_plan() -> RenderPlan {
         mode: RenderMode::Mono,
         stereo_routing: StereoRouting::DuplicateMono,
         ambisonics: AmbisonicsRenderPlan {
+            order: 1,
+            channel_ordering: AmbisonicsChannelOrdering::Acn,
+            normalization: AmbisonicsNormalization::Sn3d,
             positioning_json_path: None,
+            positioning: None,
         },
         post_convolution: PostConvolutionPlan {
             enabled: true,
