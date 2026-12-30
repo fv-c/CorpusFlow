@@ -3,8 +3,8 @@
 use corpusflow::{
     audio::MonoBuffer,
     config::{
-        AmbisonicsChannelOrdering, AmbisonicsNormalization, OverlapScheduleMode, RenderMode,
-        StereoRouting, WindowKind,
+        AmbisonicsChannelOrdering, AmbisonicsNormalization, GrainLengthVariationConfig,
+        OverlapScheduleMode, RenderMode, StereoRouting, WindowKind,
     },
     corpus::CorpusSourceFile,
     descriptor::{DescriptorNormalization, DescriptorVector},
@@ -143,6 +143,8 @@ pub fn build_synthesis_plan() -> SynthesisPlan {
         output_hop_ms: 50,
         overlap_schedule: OverlapScheduleMode::Alternating,
         irregularity_ms: 10,
+        grain_length_variation: GrainLengthVariationConfig::default(),
+        normalize_overlap: false,
     }
 }
 

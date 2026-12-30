@@ -18,8 +18,8 @@ La baseline attuale e' pensata per essere semplice, deterministica e ispezionabi
 
 - Corpus mono-first: il corpus viene caricato come WAV mono.
 - Target mono/stereo: il target puo' essere stereo, ma viene analizzato in mono tramite mixdown.
-- Matching: baseline greedy con combinazione di target cost e transition cost.
-- Synthesis: overlap-add con finestra Hann e scheduling `fixed` o `alternating`.
+- Matching: baseline greedy con combinazione di target cost e transition cost, con penalita' di ripetizione opzionale.
+- Synthesis: overlap-add con finestra Hann, scheduling `fixed` o `alternating`, lunghezza dei grani variabile e normalizzazione dell'overlap opzionali.
 - Micro-adaptation: supporto a gain matching per-grain e carrier-envelope shaping globale.
 - Rendering: output `mono` o `stereo` con routing `duplicate-mono`.
 - Post-process: convoluzione opzionale con `dry/wet mix` e normalizzazione.
@@ -129,7 +129,9 @@ Esempio minimo:
     "beta": 0.25,
     "transition_descriptor_weight": 1.0,
     "transition_seek_weight": 0.5,
-    "source_switch_penalty": 0.25
+    "source_switch_penalty": 0.25,
+    "repetition_penalty": 0.0,
+    "repetition_window_steps": 0
   },
   "micro_adaptation": {
     "gain": "off",
@@ -139,7 +141,14 @@ Esempio minimo:
     "window": "hann",
     "output_hop_ms": 50,
     "overlap_schedule": "fixed",
-    "irregularity_ms": 0
+    "irregularity_ms": 0,
+    "grain_length_variation": {
+      "enabled": false,
+      "min_ms": 160,
+      "max_ms": 360,
+      "seed": 0
+    },
+    "normalize_overlap": false
   },
   "rendering": {
     "output_sample_rate": 48000,

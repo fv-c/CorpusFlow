@@ -36,7 +36,14 @@
     "window": "hann",
     "output_hop_ms": 50,
     "overlap_schedule": "fixed",
-    "irregularity_ms": 0
+    "irregularity_ms": 0,
+    "grain_length_variation": {
+      "enabled": false,
+      "min_ms": 160,
+      "max_ms": 360,
+      "seed": 0
+    },
+    "normalize_overlap": false
   },
   "rendering": {
     "output_sample_rate": 48000,
@@ -66,6 +73,9 @@
 - `matching`: baseline target and transition cost weights. All values must be finite. `repetition_penalty` adds a cost to audio used within the last `repetition_window_steps` target frames (see `matching-model.md`); `0.0` disables it. Both fields may be omitted.
 - `micro_adaptation`: deterministic post-selection gain and carrier-envelope modes. Allowed values are `off`, `match-target-rms`, and `inherit-carrier-rms`. Carrier-envelope transfer follows the scheduled synthesis timeline, so it stays aligned even when `target.hop_size_ms` and `synthesis.output_hop_ms` differ.
 - `synthesis`: overlap-add windowing and scheduling. Current `window` baseline is `hann`.
+  - `grain_length_variation`: when enabled, each scheduled grain gets a pseudo-random length in `min_ms..=max_ms`, reproducible from `seed`. It starts where the matched grain starts and is cut short at the end of its source. Matching and descriptors still use `corpus.grain_size_ms`, so longer grains include audio that was not analyzed.
+  - `normalize_overlap`: divides the output by the square root of the summed squared windows, which keeps the level steady for unrelated grains however much they overlap. Identical or contiguous grains can come out louder. A floor preserves the fades at the edges.
+  - Both fields may be omitted.
 - `rendering`: output sample rate, output routing, and optional post-convolution. Corpus and target inputs are resampled to `output_sample_rate` before segmentation, analysis, and synthesis. When post-convolution is enabled, the convolution audio comes either from the original target file (`source = "target"`) or from an explicit WAV path (`source = "audio-file"` with `audio_path`). Ambisonics currently renders a first-order FOA WAV baseline behind the existing `ambisonics-reserved` mode name for compatibility.
 
 ## Ambisonics positioning JSON
@@ -124,6 +134,7 @@
 - matching weights must all be finite
 - `matching.repetition_penalty >= 0.0`, and a positive penalty requires `repetition_window_steps > 0`
 - `synthesis.output_hop_ms > 0`
+- enabled `grain_length_variation` requires `min_ms >= 2 * output_hop_ms` and `max_ms >= min_ms`
 - `rendering.output_sample_rate > 0`
 - `overlap_schedule = "fixed"` requires `irregularity_ms = 0`
 - `overlap_schedule = "alternating"` requires `irregularity_ms > 0` and `< output_hop_ms`

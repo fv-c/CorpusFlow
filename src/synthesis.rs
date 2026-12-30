@@ -1,8 +1,8 @@
 use crate::{
     audio::MonoBuffer,
     config::{
-        EnvelopeAdaptationMode, GainAdaptationMode, OverlapScheduleMode, SynthesisConfig,
-        WindowKind,
+        EnvelopeAdaptationMode, GainAdaptationMode, GrainLengthVariationConfig,
+        OverlapScheduleMode, SynthesisConfig, WindowKind,
     },
     corpus::CorpusSourceFile,
     index::CorpusIndex,
@@ -13,12 +13,18 @@ use crate::{
     target::TargetAnalysis,
 };
 
+/// Lowest summed window power used by overlap normalization. Below it, at the
+/// edges of the output, samples keep their fade instead of being boosted.
+const OVERLAP_POWER_FLOOR: f32 = 0.25;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SynthesisPlan {
     pub window: WindowKind,
     pub output_hop_ms: u32,
     pub overlap_schedule: OverlapScheduleMode,
     pub irregularity_ms: u32,
+    pub grain_length_variation: GrainLengthVariationConfig,
+    pub normalize_overlap: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +32,8 @@ pub struct SynthesisFrameSpec {
     pub sample_rate: u32,
     pub output_hop_frames: usize,
     pub irregularity_frames: usize,
+    /// Inclusive `(min, max)` grain length when length variation is enabled.
+    pub length_range_frames: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +58,8 @@ impl From<&SynthesisConfig> for SynthesisPlan {
             output_hop_ms: config.output_hop_ms,
             overlap_schedule: config.overlap_schedule,
             irregularity_ms: config.irregularity_ms,
+            grain_length_variation: config.grain_length_variation,
+            normalize_overlap: config.normalize_overlap,
         }
     }
 }
@@ -75,11 +85,32 @@ impl SynthesisPlan {
                     )
                 })?;
 
+            let len_frames = match spec.length_range_frames {
+                None => grain.len_frames,
+                Some((min_frames, max_frames)) => {
+                    let source = corpus_index
+                        .sources
+                        .get(grain.source_index)
+                        .ok_or_else(|| {
+                            format!(
+                                "match step {step_index} references invalid source index {}",
+                                grain.source_index
+                            )
+                        })?;
+                    let span = (max_frames - min_frames + 1) as u64;
+                    let draw = seeded_value(self.grain_length_variation.seed, step_index);
+                    let len_frames = min_frames + (draw % span) as usize;
+
+                    // A grain near the end of its source is cut short.
+                    len_frames.min(source.total_frames.saturating_sub(grain.start_frame))
+                }
+            };
+
             scheduled.push(ScheduledGrain {
                 match_step_index: step_index,
                 source_index: grain.source_index,
                 source_start_frame: grain.start_frame,
-                len_frames: grain.len_frames,
+                len_frames,
                 output_start_frame,
             });
 
@@ -133,6 +164,14 @@ impl SynthesisPlan {
             .max()
             .unwrap_or(0);
         let mut output_samples = vec![0.0; output_frames];
+        let mut overlap_power = vec![
+            0.0_f32;
+            if self.normalize_overlap {
+                output_frames
+            } else {
+                0
+            }
+        ];
         let mut window_cache_len = 0;
         let mut window_cache = Vec::new();
         let mut grain_scratch = Vec::new();
@@ -156,7 +195,7 @@ impl SynthesisPlan {
             }
 
             if window_cache_len != grain.len_frames {
-                window_cache = build_window(self.window, grain.len_frames);
+                fill_window(self.window, grain.len_frames, &mut window_cache);
                 window_cache_len = grain.len_frames;
             }
 
@@ -184,10 +223,26 @@ impl SynthesisPlan {
                 &grain_scratch
             };
 
-            for frame_index in 0..grain.len_frames {
-                output_samples[grain.output_start_frame + frame_index] +=
-                    grain_samples[frame_index] * window_cache[frame_index];
+            let start = grain.output_start_frame;
+            let end = start + grain.len_frames;
+            for ((output, sample), weight) in output_samples[start..end]
+                .iter_mut()
+                .zip(grain_samples)
+                .zip(&window_cache)
+            {
+                *output += sample * weight;
             }
+
+            if self.normalize_overlap {
+                for (power, weight) in overlap_power[start..end].iter_mut().zip(&window_cache) {
+                    *power += weight * weight;
+                }
+            }
+        }
+
+        // Empty unless `normalize_overlap` is set.
+        for (sample, power) in output_samples.iter_mut().zip(&overlap_power) {
+            *sample /= power.max(OVERLAP_POWER_FLOOR).sqrt();
         }
 
         if !matches!(micro_adaptation.envelope, EnvelopeAdaptationMode::Off) {
@@ -250,17 +305,39 @@ impl SynthesisFrameSpec {
             }
         }
 
+        let variation = plan.grain_length_variation;
+        let length_range_frames = if variation.enabled {
+            if variation.min_ms == 0 || variation.max_ms < variation.min_ms {
+                return Err("grain length variation requires 0 < min_ms <= max_ms".to_string());
+            }
+            Some((
+                ms_to_frames(sample_rate, variation.min_ms),
+                ms_to_frames(sample_rate, variation.max_ms),
+            ))
+        } else {
+            None
+        };
+
         Ok(Self {
             sample_rate,
             output_hop_frames,
             irregularity_frames,
+            length_range_frames,
         })
     }
 }
 
 pub fn build_window(kind: WindowKind, frame_size: usize) -> Vec<f32> {
+    let mut window = Vec::with_capacity(frame_size);
+    fill_window(kind, frame_size, &mut window);
+    window
+}
+
+/// Writes the window into `window`, reusing its allocation.
+fn fill_window(kind: WindowKind, frame_size: usize, window: &mut Vec<f32>) {
+    window.clear();
     match kind {
-        WindowKind::Hann => build_hann_window(frame_size),
+        WindowKind::Hann => extend_hann_window(frame_size, window),
     }
 }
 
@@ -349,24 +426,30 @@ fn scheduled_hop_frames(
     }
 }
 
-fn build_hann_window(frame_size: usize) -> Vec<f32> {
+fn extend_hann_window(frame_size: usize, window: &mut Vec<f32>) {
     use std::f32::consts::PI;
 
     if frame_size == 0 {
-        return Vec::new();
+        return;
     }
     if frame_size == 1 {
-        return vec![1.0];
+        window.push(1.0);
+        return;
     }
 
     let scale = 2.0 * PI / (frame_size - 1) as f32;
-    let mut window = Vec::with_capacity(frame_size);
 
     for index in 0..frame_size {
         window.push(0.5 - 0.5 * (scale * index as f32).cos());
     }
+}
 
-    window
+/// SplitMix64: a stateless, reproducible pseudo-random value per step.
+fn seeded_value(seed: u64, step_index: usize) -> u64 {
+    let mut value = seed.wrapping_add((step_index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
 }
 
 fn ms_to_frames(sample_rate: u32, milliseconds: u32) -> usize {
@@ -387,7 +470,10 @@ mod tests {
     use super::{ScheduledGrain, SynthesisFrameSpec, SynthesisPlan, build_window};
     use crate::{
         audio::MonoBuffer,
-        config::{EnvelopeAdaptationMode, GainAdaptationMode, OverlapScheduleMode, WindowKind},
+        config::{
+            EnvelopeAdaptationMode, GainAdaptationMode, GrainLengthVariationConfig,
+            OverlapScheduleMode, WindowKind,
+        },
         corpus::CorpusSourceFile,
         descriptor::{DescriptorNormalization, DescriptorVector},
         index::{CorpusGrainEntry, CorpusIndex, CorpusSourceInfo},
@@ -404,6 +490,8 @@ mod tests {
             output_hop_ms: 4,
             overlap_schedule: OverlapScheduleMode::Alternating,
             irregularity_ms: 1,
+            grain_length_variation: GrainLengthVariationConfig::default(),
+            normalize_overlap: false,
         };
 
         let spec = SynthesisFrameSpec::from_plan(&plan, 1_000).expect("frame spec");
@@ -430,6 +518,8 @@ mod tests {
             output_hop_ms: 2,
             overlap_schedule: OverlapScheduleMode::Fixed,
             irregularity_ms: 0,
+            grain_length_variation: GrainLengthVariationConfig::default(),
+            normalize_overlap: false,
         };
         let sequence = test_match_sequence(vec![0, 1, 0]);
         let corpus_index = test_corpus_index();
@@ -473,6 +563,8 @@ mod tests {
             output_hop_ms: 4,
             overlap_schedule: OverlapScheduleMode::Alternating,
             irregularity_ms: 1,
+            grain_length_variation: GrainLengthVariationConfig::default(),
+            normalize_overlap: false,
         };
         let sequence = test_match_sequence(vec![0, 1, 0, 1]);
         let corpus_index = test_corpus_index();
@@ -496,6 +588,8 @@ mod tests {
             output_hop_ms: 2,
             overlap_schedule: OverlapScheduleMode::Fixed,
             irregularity_ms: 0,
+            grain_length_variation: GrainLengthVariationConfig::default(),
+            normalize_overlap: false,
         };
         let corpus_sources = vec![CorpusSourceFile {
             path: PathBuf::from("source.wav"),
@@ -525,6 +619,8 @@ mod tests {
             output_hop_ms: 2,
             overlap_schedule: OverlapScheduleMode::Fixed,
             irregularity_ms: 0,
+            grain_length_variation: GrainLengthVariationConfig::default(),
+            normalize_overlap: false,
         };
         let corpus_sources = vec![
             CorpusSourceFile {
@@ -593,6 +689,8 @@ mod tests {
             output_hop_ms: 4,
             overlap_schedule: OverlapScheduleMode::Fixed,
             irregularity_ms: 0,
+            grain_length_variation: GrainLengthVariationConfig::default(),
+            normalize_overlap: false,
         };
         let corpus_sources = vec![CorpusSourceFile {
             path: PathBuf::from("source.wav"),
@@ -646,6 +744,8 @@ mod tests {
             output_hop_ms: 4,
             overlap_schedule: OverlapScheduleMode::Fixed,
             irregularity_ms: 0,
+            grain_length_variation: GrainLengthVariationConfig::default(),
+            normalize_overlap: false,
         };
         let corpus_sources = vec![CorpusSourceFile {
             path: PathBuf::from("source.wav"),
@@ -708,6 +808,86 @@ mod tests {
         assert!((first_segment_rms - 1.0).abs() < 1.0e-6);
         assert!((second_segment_rms - 0.5).abs() < 1.0e-6);
         assert!((third_segment_rms - 0.25).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn grain_length_variation_is_bounded_and_reproducible() {
+        let corpus_index = long_corpus_index(10_000);
+        let sequence = test_match_sequence(vec![0; 64]);
+        let lengths = |seed: u64| -> Vec<usize> {
+            variation_plan(8, 16, seed)
+                .schedule(1_000, &corpus_index, &sequence)
+                .expect("schedule")
+                .iter()
+                .map(|grain| grain.len_frames)
+                .collect()
+        };
+
+        let first = lengths(7);
+
+        assert!(first.iter().all(|len| (8..=16).contains(len)));
+        assert!(first.iter().any(|len| *len != first[0]));
+        assert_eq!(first, lengths(7));
+        assert_ne!(first, lengths(8));
+    }
+
+    #[test]
+    fn grain_length_variation_stops_at_the_source_end() {
+        let scheduled = variation_plan(8, 16, 0)
+            .schedule(
+                1_000,
+                &long_corpus_index(5),
+                &test_match_sequence(vec![0, 0]),
+            )
+            .expect("schedule");
+
+        assert!(scheduled.iter().all(|grain| grain.len_frames == 5));
+    }
+
+    #[test]
+    fn overlap_normalization_levels_the_sum_and_keeps_the_fades() {
+        let mut plan = variation_plan(9, 9, 0);
+        plan.normalize_overlap = true;
+        let corpus_sources = vec![CorpusSourceFile {
+            path: PathBuf::from("source.wav"),
+            audio: MonoBuffer::new(1_000, vec![1.0; 9]).expect("source"),
+        }];
+
+        let output = plan
+            .synthesize(
+                &corpus_sources,
+                &long_corpus_index(9),
+                &test_match_sequence(vec![0]),
+            )
+            .expect("synthesis");
+        let window = build_window(WindowKind::Hann, 9);
+
+        assert_eq!(output.audio.samples[0], 0.0);
+        // Below the power floor the fade survives, scaled by 1 / sqrt(floor).
+        assert!((output.audio.samples[1] - 2.0 * window[1]).abs() < 1.0e-6);
+        assert!((output.audio.samples[4] - 1.0).abs() < 1.0e-6);
+    }
+
+    fn variation_plan(min_ms: u32, max_ms: u32, seed: u64) -> SynthesisPlan {
+        SynthesisPlan {
+            window: WindowKind::Hann,
+            output_hop_ms: 4,
+            overlap_schedule: OverlapScheduleMode::Fixed,
+            irregularity_ms: 0,
+            grain_length_variation: GrainLengthVariationConfig {
+                enabled: true,
+                min_ms,
+                max_ms,
+                seed,
+            },
+            normalize_overlap: false,
+        }
+    }
+
+    fn long_corpus_index(total_frames: usize) -> CorpusIndex {
+        let mut corpus_index = test_corpus_index();
+        corpus_index.sources[0].total_frames = total_frames;
+        corpus_index
     }
 
     fn test_match_sequence(selected_grain_indices: Vec<usize>) -> MatchSequence {

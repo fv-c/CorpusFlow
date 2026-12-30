@@ -100,6 +100,18 @@ impl AppConfig {
                 );
             }
         }
+        let variation = self.synthesis.grain_length_variation;
+        if variation.enabled {
+            if variation.min_ms < self.synthesis.output_hop_ms.saturating_mul(2) {
+                return Err(
+                    "synthesis grain_length_variation.min_ms must be at least 2 * output_hop_ms"
+                        .to_string(),
+                );
+            }
+            if variation.max_ms < variation.min_ms {
+                return Err("synthesis grain_length_variation.max_ms must be >= min_ms".to_string());
+            }
+        }
         self.rendering.validate()?;
 
         Ok(())
@@ -107,7 +119,7 @@ impl AppConfig {
 
     pub fn summary(&self) -> String {
         format!(
-            "corpus(grain={}ms hop={}ms) target(frame={}ms hop={}ms) matching(alpha={}, beta={}) micro(gain={}, envelope={}) synthesis(output_hop={}ms schedule={} irregularity={}ms) rendering({})",
+            "corpus(grain={}ms hop={}ms) target(frame={}ms hop={}ms) matching(alpha={}, beta={}) micro(gain={}, envelope={}) synthesis(output_hop={}ms schedule={} irregularity={}ms) repetition(penalty={} window={}) length_variation({}) normalize_overlap={} rendering({})",
             self.corpus.grain_size_ms,
             self.corpus.grain_hop_ms,
             self.target.frame_size_ms,
@@ -119,6 +131,10 @@ impl AppConfig {
             self.synthesis.output_hop_ms,
             self.synthesis.overlap_schedule.as_str(),
             self.synthesis.irregularity_ms,
+            self.matching.repetition_penalty,
+            self.matching.repetition_window_steps,
+            self.synthesis.grain_length_variation.summary(),
+            self.synthesis.normalize_overlap,
             self.rendering.summary(),
         )
     }
@@ -213,6 +229,10 @@ pub struct SynthesisConfig {
     pub output_hop_ms: u32,
     pub overlap_schedule: OverlapScheduleMode,
     pub irregularity_ms: u32,
+    #[serde(default)]
+    pub grain_length_variation: GrainLengthVariationConfig,
+    #[serde(default)]
+    pub normalize_overlap: bool,
 }
 
 impl Default for SynthesisConfig {
@@ -222,7 +242,41 @@ impl Default for SynthesisConfig {
             output_hop_ms: 50,
             overlap_schedule: OverlapScheduleMode::Fixed,
             irregularity_ms: 0,
+            grain_length_variation: GrainLengthVariationConfig::default(),
+            normalize_overlap: false,
         }
+    }
+}
+
+/// Per-grain synthesis length drawn from `min_ms..=max_ms`. Matching still
+/// analyzes grains at `corpus.grain_size_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrainLengthVariationConfig {
+    pub enabled: bool,
+    pub min_ms: u32,
+    pub max_ms: u32,
+    pub seed: u64,
+}
+
+impl Default for GrainLengthVariationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_ms: 160,
+            max_ms: 360,
+            seed: 0,
+        }
+    }
+}
+
+impl GrainLengthVariationConfig {
+    pub fn summary(&self) -> String {
+        if !self.enabled {
+            return "off".to_string();
+        }
+
+        format!("{}..{}ms seed={}", self.min_ms, self.max_ms, self.seed)
     }
 }
 
@@ -934,6 +988,40 @@ mod tests {
         assert_eq!(
             error,
             "synthesis irregularity_ms must be smaller than output_hop_ms"
+        );
+    }
+
+    #[test]
+    fn new_fields_may_be_omitted_from_older_configs() {
+        let mut json = serde_json::to_value(AppConfig::default()).expect("config value");
+        let matching = json["matching"].as_object_mut().expect("matching");
+        matching.remove("repetition_penalty");
+        matching.remove("repetition_window_steps");
+        let synthesis = json["synthesis"].as_object_mut().expect("synthesis");
+        synthesis.remove("grain_length_variation");
+        synthesis.remove("normalize_overlap");
+
+        let parsed = AppConfig::from_json_str(&json.to_string()).expect("config should parse");
+
+        assert_eq!(parsed, AppConfig::default());
+    }
+
+    #[test]
+    fn grain_length_variation_bounds_are_validated() {
+        let mut config = AppConfig::default();
+        config.synthesis.grain_length_variation.enabled = true;
+        assert_eq!(config.validate(), Ok(()));
+
+        config.synthesis.grain_length_variation.min_ms = 99;
+        assert_eq!(
+            config.validate().expect_err("min too short"),
+            "synthesis grain_length_variation.min_ms must be at least 2 * output_hop_ms"
+        );
+
+        config.synthesis.grain_length_variation.min_ms = 400;
+        assert_eq!(
+            config.validate().expect_err("max below min"),
+            "synthesis grain_length_variation.max_ms must be >= min_ms"
         );
     }
 

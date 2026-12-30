@@ -1,5 +1,11 @@
 # Release Notes
 
+## Unreleased
+- Added optional `matching.repetition_penalty` / `repetition_window_steps`.
+- Added optional `synthesis.grain_length_variation` and `synthesis.normalize_overlap`.
+- Defaults keep the previous matching and synthesis behavior.
+- Fixed the benchmark fixtures, which no longer compiled after the ambisonics render plan change.
+
 ## 2026-04-19 baseline
 - Added canonical external JSON config export through `show-config`.
 - Added end-to-end `run [--config PATH] --output PATH` wiring from corpus and target disk inputs through matching, synthesis, micro-adaptation, rendering, and WAV output.

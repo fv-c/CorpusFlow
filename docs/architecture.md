@@ -18,9 +18,9 @@
 - `index.rs`: exact corpus grain index and descriptor storage
 - `target.rs`: target loading, frame planning, mono analysis, descriptor pass
 - `descriptor.rs`: descriptor spec skeleton
-- `matching.rs`: greedy baseline matcher with target and transition costs
+- `matching.rs`: greedy baseline matcher with target and transition costs and an optional repetition penalty
 - `micro_adaptation.rs`: optional post-selection gain and carrier-envelope hooks
-- `synthesis.rs`: overlap-add synthesis, explicit windowing, fixed/alternating scheduling
+- `synthesis.rs`: overlap-add synthesis, explicit windowing, fixed/alternating scheduling, optional seeded grain length variation and overlap normalization
 - `rendering.rs`: output/render skeleton
 
 ## Minimal viable architecture
