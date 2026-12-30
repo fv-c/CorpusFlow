@@ -12,6 +12,8 @@ pub struct MatchingModel {
     pub transition_descriptor_weight: f32,
     pub transition_seek_weight: f32,
     pub source_switch_penalty: f32,
+    pub repetition_penalty: f32,
+    pub repetition_window_steps: u32,
 }
 
 impl From<&MatchingConfig> for MatchingModel {
@@ -22,6 +24,8 @@ impl From<&MatchingConfig> for MatchingModel {
             transition_descriptor_weight: config.transition_descriptor_weight,
             transition_seek_weight: config.transition_seek_weight,
             source_switch_penalty: config.source_switch_penalty,
+            repetition_penalty: config.repetition_penalty,
+            repetition_window_steps: config.repetition_window_steps,
         }
     }
 }
@@ -33,6 +37,7 @@ pub struct MatchCost {
     pub transition_descriptor_distance: f32,
     pub transition_seek_distance: f32,
     pub source_switch_cost: f32,
+    pub repetition_cost: f32,
     pub total_cost: f32,
 }
 
@@ -99,6 +104,7 @@ impl MatchingModel {
             transition_descriptor_distance,
             transition_seek_distance,
             source_switch_cost,
+            repetition_cost: 0.0,
             total_cost: self.alpha * target_distance + self.beta * transition_cost,
         }
     }
@@ -116,6 +122,7 @@ pub fn greedy_match(
     let mut steps = Vec::with_capacity(target_analysis.frames.len());
     let mut total_cost = 0.0;
     let mut previous_grain_index = None;
+    let mut history = RepetitionHistory::new(model, corpus_index.len());
 
     for (target_frame_index, target_frame) in target_analysis.frames.iter().enumerate() {
         let (selected_grain_index, cost) = select_best_candidate(
@@ -123,7 +130,13 @@ pub fn greedy_match(
             corpus_index,
             target_frame.normalized_descriptor,
             previous_grain_index,
+            history.as_ref(),
+            target_frame_index,
         );
+
+        if let Some(history) = history.as_mut() {
+            history.record(corpus_index, selected_grain_index, target_frame_index);
+        }
 
         total_cost += cost.total_cost;
         steps.push(MatchStep {
@@ -142,26 +155,42 @@ fn select_best_candidate(
     corpus_index: &CorpusIndex,
     target_descriptor: DescriptorVector,
     previous_grain_index: Option<usize>,
+    history: Option<&RepetitionHistory>,
+    step: usize,
 ) -> (usize, MatchCost) {
     let previous = previous_grain_index.map(|index| TransitionReference {
         descriptor: corpus_index.normalized_descriptors[index],
         grain: corpus_index.grains[index],
     });
-    let mut best_grain_index = 0;
-    let mut best_cost = model.score_candidate(
-        target_descriptor,
-        corpus_index.normalized_descriptors[0],
-        previous,
-        &corpus_index.grains[0],
-    );
-
-    for candidate_index in 1..corpus_index.normalized_descriptors.len() {
-        let candidate_cost = model.score_candidate(
+    // The grain that follows the previous one in the same source is normal
+    // forward playback, so it is never counted as a repetition.
+    let continuation_index = previous_grain_index.and_then(|index| {
+        let next = corpus_index.grains.get(index + 1)?;
+        (next.source_index == corpus_index.grains[index].source_index).then_some(index + 1)
+    });
+    let score = |candidate_index: usize| {
+        let mut cost = model.score_candidate(
             target_descriptor,
             corpus_index.normalized_descriptors[candidate_index],
             previous,
             &corpus_index.grains[candidate_index],
         );
+
+        if let Some(history) = history {
+            if continuation_index != Some(candidate_index) {
+                cost.repetition_cost = history.cost(candidate_index, step);
+                cost.total_cost += cost.repetition_cost;
+            }
+        }
+
+        cost
+    };
+
+    let mut best_grain_index = 0;
+    let mut best_cost = score(0);
+
+    for candidate_index in 1..corpus_index.normalized_descriptors.len() {
+        let candidate_cost = score(candidate_index);
 
         if candidate_cost.total_cost < best_cost.total_cost {
             best_grain_index = candidate_index;
@@ -170,6 +199,68 @@ fn select_best_candidate(
     }
 
     (best_grain_index, best_cost)
+}
+
+/// Remembers when each grain's audio was last used, so that reusing it soon
+/// costs extra. The penalty fades linearly to zero over `window_steps`.
+struct RepetitionHistory {
+    penalty: f32,
+    window_steps: usize,
+    last_used_step: Vec<Option<usize>>,
+}
+
+impl RepetitionHistory {
+    fn new(model: &MatchingModel, grain_count: usize) -> Option<Self> {
+        if model.repetition_penalty <= 0.0 || model.repetition_window_steps == 0 {
+            return None;
+        }
+
+        Some(Self {
+            penalty: model.repetition_penalty,
+            window_steps: model.repetition_window_steps as usize,
+            last_used_step: vec![None; grain_count],
+        })
+    }
+
+    fn cost(&self, grain_index: usize, step: usize) -> f32 {
+        let Some(used_step) = self.last_used_step[grain_index] else {
+            return 0.0;
+        };
+        let age = step - used_step;
+        if age > self.window_steps {
+            return 0.0;
+        }
+
+        self.penalty * (self.window_steps + 1 - age) as f32 / self.window_steps as f32
+    }
+
+    /// Marks the selected grain and every grain sharing audio with it.
+    /// Relies on the index keeping each source's grains contiguous and ordered
+    /// by start frame, as `CorpusIndex::build` does.
+    fn record(&mut self, corpus_index: &CorpusIndex, grain_index: usize, step: usize) {
+        let selected = corpus_index.grains[grain_index];
+        let shares_audio = |other: &CorpusGrainEntry| {
+            other.source_index == selected.source_index
+                && other.start_frame < selected.start_frame + selected.len_frames
+                && selected.start_frame < other.start_frame + other.len_frames
+        };
+
+        self.last_used_step[grain_index] = Some(step);
+
+        for index in (0..grain_index).rev() {
+            if !shares_audio(&corpus_index.grains[index]) {
+                break;
+            }
+            self.last_used_step[index] = Some(step);
+        }
+
+        for index in grain_index + 1..corpus_index.grains.len() {
+            if !shares_audio(&corpus_index.grains[index]) {
+                break;
+            }
+            self.last_used_step[index] = Some(step);
+        }
+    }
 }
 
 fn squared_euclidean_distance(left: DescriptorVector, right: DescriptorVector) -> f32 {
@@ -221,6 +312,8 @@ mod tests {
             transition_descriptor_weight: 1.0,
             transition_seek_weight: 1.0,
             source_switch_penalty: 1.0,
+            repetition_penalty: 0.0,
+            repetition_window_steps: 0,
         };
         let corpus_index = test_corpus_index(
             vec![
@@ -299,6 +392,8 @@ mod tests {
                 transition_descriptor_weight: 1.0,
                 transition_seek_weight: 1.0,
                 source_switch_penalty: 2.0,
+                repetition_penalty: 0.0,
+                repetition_window_steps: 0,
             },
             &corpus_index,
             &target_analysis,
@@ -311,6 +406,8 @@ mod tests {
                 transition_descriptor_weight: 0.0,
                 transition_seek_weight: 1.0,
                 source_switch_penalty: 4.0,
+                repetition_penalty: 0.0,
+                repetition_window_steps: 0,
             },
             &corpus_index,
             &target_analysis,
@@ -332,6 +429,8 @@ mod tests {
             transition_descriptor_weight: 2.0,
             transition_seek_weight: 3.0,
             source_switch_penalty: 4.0,
+            repetition_penalty: 0.0,
+            repetition_window_steps: 0,
         };
         let previous = TransitionReference {
             descriptor: DescriptorVector::new([1.0, 0.0, 0.0, 0.0, 0.0]),
@@ -404,6 +503,79 @@ mod tests {
     }
 
     #[test]
+    fn repetition_penalty_moves_away_from_a_just_used_grain() {
+        let corpus_index = test_corpus_index(
+            vec![
+                DescriptorVector::new([0.0, 0.0, 0.0, 0.0, 0.0]),
+                DescriptorVector::new([5.0, 0.0, 0.0, 0.0, 0.0]),
+                DescriptorVector::new([1.0, 0.0, 0.0, 0.0, 0.0]),
+            ],
+            100,
+        );
+        let target_analysis =
+            test_target_analysis(vec![DescriptorVector::new([0.0, 0.0, 0.0, 0.0, 0.0]); 4]);
+
+        let free = greedy_match(&repetition_model(0.0, 0), &corpus_index, &target_analysis)
+            .expect("match");
+        let penalized = greedy_match(&repetition_model(4.0, 2), &corpus_index, &target_analysis)
+            .expect("match");
+
+        assert_eq!(selected_grains(&free), vec![0, 0, 0, 0]);
+        assert_eq!(selected_grains(&penalized), vec![0, 2, 0, 2]);
+        assert_eq!(penalized.steps[0].cost.repetition_cost, 0.0);
+        // Grain 0 was used two steps before: half of the penalty is left.
+        assert_eq!(penalized.steps[2].cost.repetition_cost, 2.0);
+    }
+
+    #[test]
+    fn repetition_penalty_covers_overlapping_grains_but_not_forward_playback() {
+        let mut corpus_index = test_corpus_index(
+            vec![
+                DescriptorVector::new([0.0, 0.0, 0.0, 0.0, 0.0]),
+                DescriptorVector::new([0.1, 0.0, 0.0, 0.0, 0.0]),
+                DescriptorVector::new([2.0, 0.0, 0.0, 0.0, 0.0]),
+            ],
+            100,
+        );
+        corpus_index.grains[1].start_frame = 50;
+        corpus_index.grains[2].start_frame = 200;
+        let target_analysis = test_target_analysis(vec![
+            DescriptorVector::new([0.1, 0.0, 0.0, 0.0, 0.0]),
+            DescriptorVector::new([0.0, 0.0, 0.0, 0.0, 0.0]),
+        ]);
+
+        let backwards = greedy_match(&repetition_model(10.0, 4), &corpus_index, &target_analysis)
+            .expect("match");
+        let forwards = greedy_match(
+            &repetition_model(10.0, 4),
+            &corpus_index,
+            &test_target_analysis(vec![
+                DescriptorVector::new([0.0, 0.0, 0.0, 0.0, 0.0]),
+                DescriptorVector::new([0.1, 0.0, 0.0, 0.0, 0.0]),
+            ]),
+        )
+        .expect("match");
+
+        // Grain 0 overlaps the grain just used, so going back to it is penalized.
+        assert_eq!(selected_grains(&backwards), vec![1, 2]);
+        // Grain 1 directly follows grain 0, so it stays free.
+        assert_eq!(selected_grains(&forwards), vec![0, 1]);
+        assert_eq!(forwards.steps[1].cost.repetition_cost, 0.0);
+    }
+
+    fn repetition_model(repetition_penalty: f32, repetition_window_steps: u32) -> MatchingModel {
+        MatchingModel {
+            alpha: 1.0,
+            beta: 0.0,
+            transition_descriptor_weight: 0.0,
+            transition_seek_weight: 0.0,
+            source_switch_penalty: 0.0,
+            repetition_penalty,
+            repetition_window_steps,
+        }
+    }
+
+    #[test]
     fn greedy_match_returns_empty_sequence_for_empty_target_analysis() {
         let model = MatchingModel {
             alpha: 1.0,
@@ -411,6 +583,8 @@ mod tests {
             transition_descriptor_weight: 1.0,
             transition_seek_weight: 0.5,
             source_switch_penalty: 0.25,
+            repetition_penalty: 0.0,
+            repetition_window_steps: 0,
         };
         let corpus_index =
             test_corpus_index(vec![DescriptorVector::new([0.0, 0.0, 0.0, 0.0, 0.0])], 100);

@@ -1,7 +1,7 @@
 # Matching Model Notes
 
 ## Baseline cost
-`C_t(j) = alpha * target_distance + beta * transition_cost`
+`C_t(j) = alpha * target_distance + beta * transition_cost + repetition_cost`
 
 ## Baseline terms
 - `target_distance`: descriptor distance between current target frame and candidate grain
@@ -15,8 +15,14 @@
   - normalized seek-distance term enabled
   - source-switch penalty enabled
 
+## Repetition penalty
+- Off by default (`repetition_penalty = 0.0`).
+- Selecting a grain marks it and every grain of the same source that shares audio with it.
+- A marked grain costs `repetition_penalty * (window + 1 - age) / window` for `age <= repetition_window_steps`, then 0.
+- The grain that directly follows the previous one in the same source is exempt: that is forward playback.
+- The term is not scaled by `beta`, so it also works with continuity disabled (`beta = 0`).
+
 ## Extension points
-- Reuse penalties
 - Top-k stochastic selection
 - Continuity constraints
 - Path search variants

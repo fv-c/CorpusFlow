@@ -24,7 +24,9 @@
     "beta": 0.25,
     "transition_descriptor_weight": 1.0,
     "transition_seek_weight": 0.5,
-    "source_switch_penalty": 0.25
+    "source_switch_penalty": 0.25,
+    "repetition_penalty": 0.0,
+    "repetition_window_steps": 0
   },
   "micro_adaptation": {
     "gain": "off",
@@ -61,7 +63,7 @@
 ## Section notes
 - `corpus`: fixed-grid grain planning for corpus ingestion. `root` is the WAV file or directory root. `mono_only=true` keeps the mono corpus baseline explicit by downmixing stereo corpus WAVs before segmentation.
 - `target`: target analysis input and frame grid. `path` is the target WAV path.
-- `matching`: baseline target and transition cost weights. All values must be finite.
+- `matching`: baseline target and transition cost weights. All values must be finite. `repetition_penalty` adds a cost to audio used within the last `repetition_window_steps` target frames (see `matching-model.md`); `0.0` disables it. Both fields may be omitted.
 - `micro_adaptation`: deterministic post-selection gain and carrier-envelope modes. Allowed values are `off`, `match-target-rms`, and `inherit-carrier-rms`. Carrier-envelope transfer follows the scheduled synthesis timeline, so it stays aligned even when `target.hop_size_ms` and `synthesis.output_hop_ms` differ.
 - `synthesis`: overlap-add windowing and scheduling. Current `window` baseline is `hann`.
 - `rendering`: output sample rate, output routing, and optional post-convolution. Corpus and target inputs are resampled to `output_sample_rate` before segmentation, analysis, and synthesis. When post-convolution is enabled, the convolution audio comes either from the original target file (`source = "target"`) or from an explicit WAV path (`source = "audio-file"` with `audio_path`). Ambisonics currently renders a first-order FOA WAV baseline behind the existing `ambisonics-reserved` mode name for compatibility.
@@ -120,6 +122,7 @@
 - `target.frame_size_ms > 0`
 - `target.hop_size_ms > 0`
 - matching weights must all be finite
+- `matching.repetition_penalty >= 0.0`, and a positive penalty requires `repetition_window_steps > 0`
 - `synthesis.output_hop_ms > 0`
 - `rendering.output_sample_rate > 0`
 - `overlap_schedule = "fixed"` requires `irregularity_ms = 0`

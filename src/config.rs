@@ -69,6 +69,14 @@ impl AppConfig {
         {
             return Err("matching weights must be finite".to_string());
         }
+        if !self.matching.repetition_penalty.is_finite() || self.matching.repetition_penalty < 0.0 {
+            return Err("matching repetition_penalty must be finite and >= 0.0".to_string());
+        }
+        if self.matching.repetition_penalty > 0.0 && self.matching.repetition_window_steps == 0 {
+            return Err(
+                "matching repetition_penalty > 0 requires repetition_window_steps > 0".to_string(),
+            );
+        }
         if self.synthesis.output_hop_ms == 0 {
             return Err("synthesis output_hop_ms must be > 0".to_string());
         }
@@ -162,6 +170,10 @@ pub struct MatchingConfig {
     pub transition_descriptor_weight: f32,
     pub transition_seek_weight: f32,
     pub source_switch_penalty: f32,
+    #[serde(default)]
+    pub repetition_penalty: f32,
+    #[serde(default)]
+    pub repetition_window_steps: u32,
 }
 
 impl Default for MatchingConfig {
@@ -172,6 +184,8 @@ impl Default for MatchingConfig {
             transition_descriptor_weight: 1.0,
             transition_seek_weight: 0.5,
             source_switch_penalty: 0.25,
+            repetition_penalty: 0.0,
+            repetition_window_steps: 0,
         }
     }
 }
@@ -857,10 +871,24 @@ mod tests {
             transition_descriptor_weight: 1.0,
             transition_seek_weight: 0.5,
             source_switch_penalty: 0.25,
+            repetition_penalty: 0.0,
+            repetition_window_steps: 0,
         };
 
         let error = config.validate().expect_err("config should be invalid");
         assert_eq!(error, "matching weights must be finite");
+    }
+
+    #[test]
+    fn repetition_penalty_requires_a_window() {
+        let mut config = AppConfig::default();
+        config.matching.repetition_penalty = 1.0;
+
+        let error = config.validate().expect_err("config should be invalid");
+        assert_eq!(
+            error,
+            "matching repetition_penalty > 0 requires repetition_window_steps > 0"
+        );
     }
 
     #[test]

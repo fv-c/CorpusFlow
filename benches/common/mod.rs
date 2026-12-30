@@ -80,6 +80,8 @@ pub fn build_matching_model() -> MatchingModel {
         transition_descriptor_weight: 1.0,
         transition_seek_weight: 0.5,
         source_switch_penalty: 0.25,
+        repetition_penalty: 0.0,
+        repetition_window_steps: 0,
     }
 }
 
@@ -127,6 +129,7 @@ pub fn build_match_sequence(step_count: usize, grain_count: usize) -> MatchSeque
                     transition_descriptor_distance: 0.0,
                     transition_seek_distance: 0.0,
                     source_switch_cost: 0.0,
+                    repetition_cost: 0.0,
                     total_cost: 0.0,
                 },
             })

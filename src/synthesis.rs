@@ -725,6 +725,7 @@ mod tests {
                         transition_descriptor_distance: 0.0,
                         transition_seek_distance: 0.0,
                         source_switch_cost: 0.0,
+                        repetition_cost: 0.0,
                         total_cost: 0.0,
                     },
                 })
